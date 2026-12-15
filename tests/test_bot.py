@@ -148,7 +148,7 @@ def test_ask_scout_refusal_returns_empty():
 
 def test_run_scouts_without_key(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    assert bot.run_scouts(dict(bot.DEFAULT_CONFIG), TODAY) == []
+    assert bot.run_scouts(dict(bot.DEFAULT_CONFIG), TODAY) == ([], [])
 
 
 # ---------- merge, sort, messages
@@ -197,8 +197,9 @@ def env(monkeypatch, tmp_path):
     sent = []
     monkeypatch.setattr(bot, "send", lambda token, chat, text: sent.append(text))
     items = [H("One", "https://e.com/1", deadline="2027-01-10"), H("Two", "https://e.com/2")]
-    monkeypatch.setattr(bot, "collect", lambda cfg, today: list(items))
-    return SimpleNamespace(sent=sent, items=items, tmp=tmp_path)
+    accounts = []
+    monkeypatch.setattr(bot, "collect", lambda cfg, today: (list(items), list(accounts)))
+    return SimpleNamespace(sent=sent, items=items, accounts=accounts, tmp=tmp_path)
 
 
 def test_main_sends_only_new(env):
@@ -238,3 +239,48 @@ def test_chat_id_goes_to_telegram_not_log(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "-1001234567890" not in out and "7890" in out
     assert sent and sent[0][0] == "-1001234567890" and "-1001234567890" in sent[0][1]
+
+
+# ---------- Instagram: two steps and organizer accounts
+
+def test_instagram_verifies_undated_leads_on_whole_web():
+    step1 = json.dumps({
+        "items": [{"name": "Dated post", "url": "https://www.instagram.com/p/a1/", "deadline": "2026-12-28"}],
+        "accounts": [{"handle": "@hacknukz", "name": "HackNU"}, {"handle": "p"}, {"handle": "bad handle!"},
+                     {"url": "https://www.instagram.com/kazhackstan.kz/"}],
+        "leads": [{"name": "Case Cup", "organizer_handle": "qclkz", "post_url": "https://www.instagram.com/p/b2/",
+                   "hint": "registration open"}],
+    })
+    step2 = json.dumps({"items": [{"name": "Case Cup", "url": "https://qcl.kz/case", "deadline": "2027-01-20"}]})
+    msgs = FakeMessages([text_resp(step1), text_resp(step2)])
+    client = SimpleNamespace(beta=SimpleNamespace(messages=msgs))
+    items, accounts = bot.ask_instagram(client, dict(bot.DEFAULT_CONFIG), TODAY)
+    assert [h.name for h in items] == ["Dated post", "Case Cup"]
+    assert all(h.source == "Instagram · Айгерім" for h in items)
+    assert [a.handle for a in accounts] == ["hacknukz", "kazhackstan.kz"]
+    assert msgs.calls[0]["tools"][0]["allowed_domains"] == ["instagram.com"]
+    assert "allowed_domains" not in msgs.calls[1]["tools"][0]  # verification searches the whole web
+    assert "Case Cup" in msgs.calls[1]["messages"][0]["content"]
+
+
+def test_instagram_without_leads_makes_one_call():
+    msgs = FakeMessages([text_resp('{"items":[],"accounts":[],"leads":[]}')])
+    client = SimpleNamespace(beta=SimpleNamespace(messages=msgs))
+    assert bot.ask_instagram(client, dict(bot.DEFAULT_CONFIG), TODAY) == ([], [])
+    assert len(msgs.calls) == 1
+
+
+def test_accounts_message_escaped():
+    txt = bot.accounts_html([bot.IgAccount("hacknukz", "HackNU <3", "Студенттік хакатон & т.б.")])
+    assert 'href="https://www.instagram.com/hacknukz/"' in txt
+    assert "HackNU &lt;3" in txt and "&amp; т.б." in txt
+
+
+def test_main_sends_new_accounts_once(env):
+    env.items.clear()
+    env.accounts.append(bot.IgAccount("hacknukz", "HackNU"))
+    assert bot.main([]) == 0
+    assert len(env.sent) == 1 and "@hacknukz" in env.sent[0]
+    env.sent.clear()
+    assert bot.main([]) == 0
+    assert env.sent == []

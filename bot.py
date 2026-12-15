@@ -268,9 +268,9 @@ def scout_prompt(name: str, beat: str, cfg: dict, today: dt.date, scout_id: str 
     if scout_id == "instagram" and cfg.get("instagram_accounts"):
         accounts = ("\nAlso look for recent posts from these Instagram accounts: "
                     + ", ".join("@" + str(a).lstrip("@") for a in cfg["instagram_accounts"][:15]) + ".")
-    return f"""Today is {today.isoformat()}. You are "{name}", one of four hackathon scouts. Your beat: {beat}.
+    return f"""Today is {today.isoformat()}. You are "{name}", one of five scouts looking for hackathons and competitions. Your beat: {beat}.
 The reader's filters: topic: {cfg['topic']}; format: {cfg['format']}; region: {cfg['region']}; participants: {cfg['level']}; time window: events happening or with registration open within the next {cfg['months']} month(s) from today; extra wishes: {cfg.get('extra') or 'none'}.
-Search the web now and find up to 6 REAL hackathons that fit your beat AND the filters.{accounts} Keep only events that end on or after today. Use only events you actually saw on a web page in this search; never invent names, dates, prizes or links. Unknown fields stay "".
+Search the web now and find up to 6 REAL events that fit your beat AND the filters.{accounts} Keep only events that end on or after today. Use only events you actually saw on a web page in this search; never invent names, dates, prizes or links. Unknown fields stay "".
 Finish with only this JSON and nothing after it:
 {{"items":[{{"name":"","organizer":"","start":"YYYY-MM-DD","end":"YYYY-MM-DD","deadline":"YYYY-MM-DD (registration deadline) or empty","mode":"online|offline|hybrid","location":"City, Country or Online","prize":"short, e.g. $10,000","topics":["AI"],"url":"https://official page or listing","note":"one short sentence in Kazakh language saying why it fits"}}]}}"""
 
@@ -297,14 +297,11 @@ def extract_json(text: str):
     return None
 
 
-def ask_scout(client, scout_id: str, cfg: dict, today: dt.date) -> list[Hackathon]:
+def ask_claude(client, cfg: dict, who: str, prompt: str, tools: list) -> str | None:
+    """One request with server-side web tools; returns the reply text, or None on failure."""
     import anthropic
 
-    name, beat = SCOUTS[scout_id]
-    messages = [{"role": "user", "content": scout_prompt(name, beat, cfg, today, scout_id)}]
-    search = {"type": "web_search_20260318", "name": "web_search", "max_uses": 8}
-    if scout_id in SCOUT_DOMAINS:
-        search["allowed_domains"] = SCOUT_DOMAINS[scout_id]
+    messages = [{"role": "user", "content": prompt}]
     resp = None
     try:
         for _ in range(5):  # a long web search turn may pause; send it back to continue
@@ -314,51 +311,155 @@ def ask_scout(client, scout_id: str, cfg: dict, today: dt.date) -> list[Hackatho
                 betas=["server-side-fallback-2026-07-01"],
                 fallbacks="default",
                 output_config={"effort": cfg.get("effort", "medium")},
-                tools=[search],
+                tools=tools,
                 messages=messages,
             )
             if resp.stop_reason != "pause_turn":
                 break
             messages.append({"role": "assistant", "content": resp.content})
     except anthropic.AuthenticationError:
-        log(f"{name}: ANTHROPIC_API_KEY жарамсыз")
-        return []
+        log(f"{who}: ANTHROPIC_API_KEY жарамсыз")
+        return None
     except anthropic.RateLimitError:
-        log(f"{name}: лимит толды, бұл жолы өткізіп жіберемін")
-        return []
+        log(f"{who}: лимит толды, бұл жолы өткізіп жіберемін")
+        return None
     except anthropic.APIStatusError as e:
-        log(f"{name}: API қатесі {e.status_code}: {e.message}")
-        return []
+        log(f"{who}: API қатесі {e.status_code}: {e.message}")
+        return None
     except anthropic.APIConnectionError as e:
-        log(f"{name}: байланыс қатесі: {e}")
-        return []
+        log(f"{who}: байланыс қатесі: {e}")
+        return None
 
     if resp is None or resp.stop_reason == "refusal":
-        log(f"{name}: жауап жоқ ({resp.stop_reason if resp else 'none'})")
-        return []
-    text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
-    data = extract_json(text)
+        log(f"{who}: жауап жоқ ({resp.stop_reason if resp else 'none'})")
+        return None
+    return "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
+
+
+def web_search(max_uses: int, domains: list[str] | None = None) -> dict:
+    tool = {"type": "web_search_20260318", "name": "web_search", "max_uses": max_uses}
+    if domains:
+        tool["allowed_domains"] = domains
+    return tool
+
+
+def items_from(data, who: str, label: str) -> list[Hackathon]:
     items = data.get("items") if isinstance(data, dict) else None
     if not isinstance(items, list):
-        log(f"{name}: JSON оқылмады")
+        log(f"{who}: JSON оқылмады")
         return []
-    out = [h for h in (clean_item(x, SCOUT_LABEL.get(scout_id, name)) for x in items) if h]
-    log(f"{name}: {len(out)} хакатон")
+    out = [h for h in (clean_item(x, label) for x in items) if h]
+    log(f"{who}: {len(out)} жарыс")
     return out
 
 
-def run_scouts(cfg: dict, today: dt.date) -> list[Hackathon]:
+def ask_scout(client, scout_id: str, cfg: dict, today: dt.date) -> list[Hackathon]:
+    if scout_id == "instagram":
+        return ask_instagram(client, cfg, today)[0]
+    name, beat = SCOUTS[scout_id]
+    text = ask_claude(client, cfg, name, scout_prompt(name, beat, cfg, today, scout_id),
+                      [web_search(8, SCOUT_DOMAINS.get(scout_id))])
+    if text is None:
+        return []
+    return items_from(extract_json(text), name, SCOUT_LABEL.get(scout_id, name))
+
+
+# ---------------------------------------------------------------- Instagram
+
+IG_HANDLE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
+IG_RESERVED = {"p", "reel", "reels", "explore", "stories", "accounts", "tv"}
+
+
+@dataclass
+class IgAccount:
+    handle: str
+    name: str = ""
+    about: str = ""
+
+    @property
+    def url(self) -> str:
+        return f"https://www.instagram.com/{self.handle}/"
+
+    @property
+    def key(self) -> str:
+        return "ig:" + self.handle.lower()
+
+
+def clean_account(raw) -> IgAccount | None:
+    if not isinstance(raw, dict):
+        return None
+    handle = str(raw.get("handle") or "").strip().lstrip("@")
+    if not handle:  # take it from a profile link
+        m = re.match(r"^https://(?:www\.)?instagram\.com/([A-Za-z0-9._]{1,30})/?$", str(raw.get("url") or ""))
+        handle = m[1] if m else ""
+    if not IG_HANDLE.match(handle) or handle.lower() in IG_RESERVED:
+        return None
+    return IgAccount(handle, str(raw.get("name") or "").strip()[:80], str(raw.get("about") or "").strip()[:160])
+
+
+def instagram_prompt(cfg: dict, today: dt.date) -> str:
+    name, beat = SCOUTS["instagram"]
+    base = scout_prompt(name, beat, cfg, today, "instagram")
+    base = base[: base.index("Finish with only this JSON")]
+    return base + """Search results from Instagram are often profile pages without dates, so also report:
+- "accounts": Instagram accounts of organizers that regularly announce such competitions (up to 8);
+- "leads": competitions you saw announced but whose dates or deadline you could not read (up to 8).
+Put a competition in "items" only when you saw its dates or deadline yourself.
+Finish with only this JSON and nothing after it:
+{"items":[{"name":"","organizer":"","start":"YYYY-MM-DD","end":"YYYY-MM-DD","deadline":"YYYY-MM-DD or empty","mode":"online|offline|hybrid","location":"City, Country or Online","prize":"","topics":[""],"url":"https://www.instagram.com/p/... or the official page","note":"one short sentence in Kazakh language saying why it fits"}],
+ "accounts":[{"handle":"without @","name":"","about":"what they organize, short, in Kazakh"}],
+ "leads":[{"name":"","organizer_handle":"","post_url":"https://www.instagram.com/...","hint":"what the post said"}]}"""
+
+
+def verify_prompt(leads: list[dict], cfg: dict, today: dt.date) -> str:
+    return f"""Today is {today.isoformat()}. These competitions were announced on Instagram, but their dates are unknown:
+{json.dumps(leads, ensure_ascii=False, indent=1)}
+For each one, search the web to confirm it is real and find its dates, registration deadline, format, place, prize and the best link (the official page; if there is none, the Instagram post). Keep only events that end on or after today and happen within the next {cfg['months']} month(s), or whose registration is open now. Drop any you cannot confirm. Never invent details; unknown fields stay "".
+Finish with only this JSON and nothing after it:
+{{"items":[{{"name":"","organizer":"","start":"YYYY-MM-DD","end":"YYYY-MM-DD","deadline":"YYYY-MM-DD or empty","mode":"online|offline|hybrid","location":"City, Country or Online","prize":"","topics":[""],"url":"https://...","note":"one short sentence in Kazakh language saying why it fits"}}]}}"""
+
+
+def ask_instagram(client, cfg: dict, today: dt.date) -> tuple[list[Hackathon], list[IgAccount]]:
+    """Step 1: search instagram.com. Step 2: confirm undated leads on the whole web."""
+    name = SCOUTS["instagram"][0]
+    label = SCOUT_LABEL["instagram"]
+    text = ask_claude(client, cfg, name, instagram_prompt(cfg, today),
+                      [web_search(10, SCOUT_DOMAINS["instagram"])])
+    data = extract_json(text) if text else None
+    if not isinstance(data, dict):
+        log(f"{name}: Instagram нәтижесі оқылмады")
+        return [], []
+    items = items_from(data, name, label) if isinstance(data.get("items"), list) else []
+    raw_accounts = data.get("accounts") if isinstance(data.get("accounts"), list) else []
+    accounts = list({a.key: a for a in (clean_account(x) for x in raw_accounts[:8]) if a}.values())
+    raw_leads = data.get("leads") if isinstance(data.get("leads"), list) else []
+    leads = [{k: str(x.get(k) or "")[:300] for k in ("name", "organizer_handle", "post_url", "hint")}
+             for x in raw_leads[:8] if isinstance(x, dict) and x.get("name")]
+    log(f"{name}: {len(accounts)} парақша, {len(leads)} тексерілмеген хабарландыру")
+    if leads:
+        text = ask_claude(client, cfg, name, verify_prompt(leads, cfg, today), [web_search(8)])
+        if text is not None:
+            items += items_from(extract_json(text), name, label)
+    return items, accounts
+
+
+def run_scouts(cfg: dict, today: dt.date) -> tuple[list[Hackathon], list[IgAccount]]:
     if not os.environ.get("ANTHROPIC_API_KEY"):
         log("ANTHROPIC_API_KEY жоқ: Claude агенттері өткізілді, тек Devpost.")
-        return []
+        return [], []
     import anthropic
 
     client = anthropic.Anthropic()
     found: list[Hackathon] = []
+    accounts: list[IgAccount] = []
     for sid in cfg.get("scouts") or []:
-        if sid in SCOUTS:
+        if sid == "instagram":
+            items, accs = ask_instagram(client, cfg, today)
+            found += items
+            accounts += accs
+        elif sid in SCOUTS:
             found += ask_scout(client, sid, cfg, today)
-    return found
+    return found, accounts
 
 
 # ---------------------------------------------------------------- seen store
@@ -425,6 +526,20 @@ def build_messages(items: list[Hackathon], today: dt.date) -> list[str]:
     return chunks
 
 
+def accounts_html(accounts: list[IgAccount]) -> str:
+    e = html.escape
+    lines = ["<b>📸 Instagram: бақылауға тұрарлық парақшалар</b>",
+             "Бұлар жарыстарды жиі жариялайды. Жазылып қойсаңыз, жаңа хабарландыруды бірінші көресіз.", ""]
+    for a in accounts:
+        line = f'• <a href="{e(a.url, quote=True)}">@{e(a.handle)}</a>'
+        if a.name:
+            line += f" · {e(a.name)}"
+        if a.about:
+            line += f"\n  <i>{e(a.about)}</i>"
+        lines.append(line)
+    return "\n".join(lines)[:TG_LIMIT]
+
+
 def tg(token: str, method: str, **payload):
     r = requests.post(TG_API.format(token=token, method=method), json=payload, timeout=30)
     try:
@@ -471,13 +586,15 @@ def load_config() -> dict:
     return cfg
 
 
-def collect(cfg: dict, today: dt.date) -> list[Hackathon]:
+def collect(cfg: dict, today: dt.date) -> tuple[list[Hackathon], list[IgAccount]]:
     lists = []
     if cfg.get("devpost", True):
         lists.append(fetch_devpost(cfg, today))
-    lists.append(run_scouts(cfg, today))
+    found, accounts = run_scouts(cfg, today)
+    lists.append(found)
     items = [h for h in merge(lists) if is_upcoming(h, today)]
-    return sorted(items, key=lambda h: sort_key(h, today))
+    accounts = list({a.key: a for a in accounts}.values())
+    return sorted(items, key=lambda h: sort_key(h, today)), accounts
 
 
 def main(argv=None) -> int:
@@ -507,25 +624,27 @@ def main(argv=None) -> int:
         log("Тест хабарлама жіберілді.")
         return 0
 
-    items = collect(cfg, today)
+    items, accounts = collect(cfg, today)
     seen = load_seen()
     fresh = items if args.all else [h for h in items if h.key not in seen]
     fresh = fresh[: int(cfg.get("max_items", 15))]
-    log(f"Барлығы {len(items)}, жаңасы {len(fresh)}")
+    new_accounts = accounts if args.all else [a for a in accounts if a.key not in seen]
+    log(f"Барлығы {len(items)}, жаңасы {len(fresh)}; жаңа Instagram парақшалары {len(new_accounts)}")
 
-    if not fresh:
+    msgs = build_messages(fresh, today) if fresh else []
+    if new_accounts:
+        msgs.append(accounts_html(new_accounts))
+    if not msgs:
         if cfg.get("send_when_empty") and not args.dry_run:
-            send(token, chat_id, f"<b>Хакатон кеңсесі</b> · {fmt_day(today.isoformat())}\nБүгін жаңа хакатон жоқ.")
+            send(token, chat_id, f"<b>Хакатон кеңсесі</b> · {fmt_day(today.isoformat())}\nБүгін жаңа жарыс жоқ.")
         return 0
-
-    msgs = build_messages(fresh, today)
     if args.dry_run:
         print("\n\n---\n\n".join(msgs))
         return 0
     for m in msgs:
         send(token, chat_id, m)
-    for h in fresh:
-        seen.setdefault(h.key, today.isoformat())
+    for key in [h.key for h in fresh] + [a.key for a in new_accounts]:
+        seen.setdefault(key, today.isoformat())
     save_seen(seen, today)
     log(f"{len(msgs)} хабарлама жіберілді.")
     return 0
