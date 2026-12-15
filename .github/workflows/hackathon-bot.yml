@@ -54,10 +54,10 @@ jobs:
       - name: Жіберілгендер тізімін сақтау
         if: github.event.inputs.mode == '' || github.event.inputs.mode == 'run'
         run: |
-          if ! git diff --quiet -- seen.json; then
+          if ! git diff --quiet -- seen.json last_digest.json; then
             git config user.name "hackathon-bot"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add seen.json
+            git add seen.json last_digest.json
             git commit -m "Жіберілген хакатондар тізімі жаңартылды"
             git push
           fi

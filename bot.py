@@ -32,6 +32,8 @@ import requests
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config.json"
 SEEN_PATH = ROOT / "seen.json"
+DIGEST_PATH = ROOT / "last_digest.json"
+BUILD_WORKFLOW = "build-project.yml"
 TG_API = "https://api.telegram.org/bot{token}/{method}"
 DEVPOST_API = "https://devpost.com/api/hackathons"
 TG_LIMIT = 4000  # Telegram allows 4096 characters per message
@@ -52,6 +54,8 @@ DEFAULT_CONFIG = {
     "devpost_keywords": [],
     "max_items": 15,
     "send_when_empty": False,
+    "build_model": "claude-opus-5-5",
+    "build_budget_usd": 15,
 }
 
 SCOUTS = {
@@ -522,7 +526,12 @@ def build_messages(items: list[Hackathon], today: dt.date) -> list[str]:
             chunks.append(cur.rstrip())
             cur = ""
         cur += block
-    chunks.append(cur.rstrip())
+    hint = ("\n\n🛠 Жоба жасату үшін ботқа <code>/build 1</code> деп жазыңыз (тізімдегі нөмірі). "
+            "Тілек қосуға болады: <code>/build 1 | Python, Telegram бот</code>")
+    if len(cur) + len(hint) > TG_LIMIT:
+        chunks.append(cur.rstrip())
+        cur = ""
+    chunks.append((cur.rstrip() + hint).strip())
     return chunks
 
 
@@ -577,6 +586,96 @@ def show_chat_ids(token: str):
             print(f"Чат …{str(cid)[-4:]}: жіберілмеді ({e})")
 
 
+# ---------------------------------------------------------------- /build commands
+
+HELP_TEXT = ("<b>Жоба агенті</b>\n"
+             "<code>/build 3</code>: соңғы тізімдегі 3-хакатонға жоба жасау\n"
+             "<code>/build https://...</code>: кез келген хакатонға жоба жасау\n"
+             "<code>/build 3 | Python, AI, Telegram бот</code>: тілекпен\n"
+             "Агент ережені оқиды, идеяларды салыстырады, жобаны тесттерімен жасап, питч пен "
+             "жіберу мәтінін дайындайды. Әдетте 30–90 минут алады.")
+
+
+def save_digest(items: list[Hackathon]):
+    data = [{"n": i, "name": h.name, "url": h.url} for i, h in enumerate(items, 1)]
+    DIGEST_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+
+
+def load_digest() -> list[dict]:
+    try:
+        data = json.loads(DIGEST_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+
+
+def parse_build(text: str) -> tuple[str, str] | None:
+    m = re.match(r"^/build(?:@\w+)?(?:\s+(.*))?$", (text or "").strip(), re.S)
+    if not m:
+        return None
+    target, _, wishes = (m[1] or "").partition("|")
+    return target.strip(), wishes.strip()
+
+
+def resolve_target(target: str, digest: list[dict]) -> str | None:
+    if not target.isdigit():
+        return target
+    for row in digest:
+        if isinstance(row, dict) and str(row.get("n")) == target:
+            return " ".join(x for x in [str(row.get("name") or ""), str(row.get("url") or "")] if x) or None
+    return None
+
+
+def dispatch_build(gh_token: str, repo: str, ref: str, hackathon: str, wishes: str):
+    r = requests.post(
+        f"https://api.github.com/repos/{repo}/actions/workflows/{BUILD_WORKFLOW}/dispatches",
+        headers={"Authorization": f"Bearer {gh_token}", "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28"},
+        json={"ref": ref, "inputs": {"hackathon": hackathon[:500], "wishes": wishes[:500]}},
+        timeout=30)
+    if r.status_code not in (200, 204):
+        raise RuntimeError(f"GitHub {r.status_code}")
+
+
+def process_commands(token: str, chat_id: str, gh_token: str, repo: str, ref: str) -> int:
+    updates = tg(token, "getUpdates", timeout=0) or []
+    if not updates:
+        return 0
+    # Confirm first, so a crash below never starts the same build twice.
+    tg(token, "getUpdates", offset=updates[-1]["update_id"] + 1, timeout=0)
+    digest, started = load_digest(), 0
+    for u in updates:
+        msg = u.get("message") or u.get("channel_post") or {}
+        if str((msg.get("chat") or {}).get("id")) != str(chat_id):
+            continue  # only the owner's chat may start builds
+        text = (msg.get("text") or "").strip()
+        if re.match(r"^/(help|start)\b", text):
+            send(token, chat_id, HELP_TEXT)
+            continue
+        cmd = parse_build(text)
+        if cmd is None:
+            continue
+        target, wishes = cmd
+        if not target:
+            send(token, chat_id, HELP_TEXT)
+            continue
+        hackathon = resolve_target(target, digest)
+        if hackathon is None:
+            send(token, chat_id, f"{html.escape(target)}-нөмірлі хакатон соңғы тізімде жоқ. "
+                                 "Сілтемесін жазыңыз: <code>/build https://...</code>")
+            continue
+        try:
+            dispatch_build(gh_token, repo, ref, hackathon, wishes)
+        except (RuntimeError, requests.RequestException) as e:
+            send(token, chat_id, f"Агентті іске қоса алмадым: {html.escape(str(e))}")
+            continue
+        started += 1
+        send(token, chat_id, f"🛠 <b>{html.escape(hackathon[:200])}</b> үшін жоба жасалып жатыр. "
+                             "Әдетте 30–90 минут алады, дайын болғанда осында жазамын.")
+    log(f"{len(updates)} хабарлама қаралды, {started} жоба іске қосылды")
+    return started
+
+
 # ---------------------------------------------------------------- main
 
 def load_config() -> dict:
@@ -603,6 +702,7 @@ def main(argv=None) -> int:
     ap.add_argument("--all", action="store_true", help="бұрын жіберілгендерін де жіберу")
     ap.add_argument("--test", action="store_true", help="тест хабарлама жіберу")
     ap.add_argument("--chat-id", action="store_true", help="чат ID-ін көрсету")
+    ap.add_argument("--commands", action="store_true", help="Telegram-дағы /build командаларын өңдеу")
     args = ap.parse_args(argv)
 
     cfg = load_config()
@@ -610,11 +710,18 @@ def main(argv=None) -> int:
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
+    if args.commands and not (token and chat_id):  # not set up yet: stay quiet, no failed runs
+        log("TELEGRAM_BOT_TOKEN немесе TELEGRAM_CHAT_ID жоқ: командалар өткізілді.")
+        return 0
     if not args.dry_run and not token:
         log("TELEGRAM_BOT_TOKEN жоқ. README-дегі 1-қадамды қараңыз.")
         return 2
     if args.chat_id:
         show_chat_ids(token)
+        return 0
+    if args.commands:
+        process_commands(token, chat_id, os.environ.get("GH_TOKEN", ""),
+                         os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GITHUB_REF_NAME") or "main")
         return 0
     if not args.dry_run and not chat_id:
         log("TELEGRAM_CHAT_ID жоқ. Алдымен --chat-id арқылы табыңыз.")
@@ -643,6 +750,8 @@ def main(argv=None) -> int:
         return 0
     for m in msgs:
         send(token, chat_id, m)
+    if fresh:
+        save_digest(fresh)
     for key in [h.key for h in fresh] + [a.key for a in new_accounts]:
         seen.setdefault(key, today.isoformat())
     save_seen(seen, today)

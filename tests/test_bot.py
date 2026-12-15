@@ -192,6 +192,7 @@ def test_message_html_escaped_and_chunked():
 def env(monkeypatch, tmp_path):
     monkeypatch.setattr(bot, "SEEN_PATH", tmp_path / "seen.json")
     monkeypatch.setattr(bot, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(bot, "DIGEST_PATH", tmp_path / "last_digest.json")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
     sent = []
@@ -284,3 +285,83 @@ def test_main_sends_new_accounts_once(env):
     env.sent.clear()
     assert bot.main([]) == 0
     assert env.sent == []
+
+
+# ---------- /build commands
+
+def test_parse_build_and_resolve():
+    assert bot.parse_build("/build 3 | Python, AI") == ("3", "Python, AI")
+    assert bot.parse_build("/build@my_bot https://x.io/h") == ("https://x.io/h", "")
+    assert bot.parse_build("/build") == ("", "")
+    assert bot.parse_build("hello") is None
+    digest = [{"n": 3, "name": "Astana AI Hack", "url": "https://x.kz/h"}]
+    assert bot.resolve_target("3", digest) == "Astana AI Hack https://x.kz/h"
+    assert bot.resolve_target("9", digest) is None
+    assert bot.resolve_target("Some Hack", digest) == "Some Hack"
+
+
+def test_main_saves_digest_and_hint(env):
+    assert bot.main([]) == 0
+    digest = json.loads((env.tmp / "last_digest.json").read_text())
+    assert [d["n"] for d in digest] == [1, 2] and digest[0]["url"] == "https://e.com/1"
+    assert "/build 1" in env.sent[-1]
+
+
+@pytest.fixture
+def tgfake(monkeypatch, tmp_path):
+    monkeypatch.setattr(bot, "DIGEST_PATH", tmp_path / "last_digest.json")
+    (tmp_path / "last_digest.json").write_text(json.dumps([{"n": 1, "name": "Hack One", "url": "https://h1.io"}]))
+    state = SimpleNamespace(updates=[], calls=[], sent=[], dispatched=[])
+
+    def fake_tg(token, method, **kw):
+        state.calls.append((method, kw))
+        if method == "getUpdates":
+            return [] if "offset" in kw else list(state.updates)
+        return {}
+    monkeypatch.setattr(bot, "tg", fake_tg)
+    monkeypatch.setattr(bot, "send", lambda token, chat, text: state.sent.append((chat, text)))
+    monkeypatch.setattr(bot, "dispatch_build", lambda *a: state.dispatched.append(a))
+    return state
+
+
+def upd(uid, chat, text):
+    return {"update_id": uid, "message": {"chat": {"id": chat}, "text": text}}
+
+
+def test_commands_only_owner_and_confirm_first(tgfake):
+    tgfake.updates = [upd(10, 999, "/build 1"), upd(11, 42, "/build 1 | Python"), upd(12, 42, "/build 7"),
+                      upd(13, 42, "/help"), upd(14, 42, "just chatting")]
+    assert bot.process_commands("t", "42", "gh", "me/repo", "main") == 1
+    assert tgfake.dispatched == [("gh", "me/repo", "main", "Hack One https://h1.io", "Python")]
+    assert tgfake.calls[1] == ("getUpdates", {"offset": 15, "timeout": 0})  # confirmed before work
+    texts = [t for c, t in tgfake.sent]
+    assert all(c == "42" for c, t in tgfake.sent)
+    assert any("жасалып жатыр" in t for t in texts)
+    assert any("7-нөмірлі" in t for t in texts)
+    assert any("Жоба агенті" in t for t in texts)
+
+
+def test_commands_skipped_without_chat_id(monkeypatch, tgfake):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "1:x")
+    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
+    tgfake.updates = [upd(1, 42, "/build 1")]
+    assert bot.main(["--commands"]) == 0
+    assert tgfake.calls == []  # setup: leave messages for --chat-id
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN")
+    assert bot.main(["--commands"]) == 0  # no token yet: no failed runs every 10 minutes
+
+
+def test_dispatch_build_request(monkeypatch):
+    seen = {}
+
+    def fake_post(url, **kw):
+        seen.update(url=url, **kw)
+        return SimpleNamespace(status_code=204)
+    monkeypatch.setattr(bot.requests, "post", fake_post)
+    bot.dispatch_build("tok", "me/repo", "main", "Hack", "AI")
+    assert seen["url"].endswith("/repos/me/repo/actions/workflows/build-project.yml/dispatches")
+    assert seen["json"] == {"ref": "main", "inputs": {"hackathon": "Hack", "wishes": "AI"}}
+    assert seen["headers"]["Authorization"] == "Bearer tok"
+    monkeypatch.setattr(bot.requests, "post", lambda *a, **k: SimpleNamespace(status_code=403))
+    with pytest.raises(RuntimeError):
+        bot.dispatch_build("tok", "me/repo", "main", "Hack", "")

@@ -8,10 +8,18 @@
   "timezone": "Asia/Almaty",
   "model": "claude-opus-5-5",
   "effort": "medium",
-  "scouts": ["online", "kz", "ai", "students", "instagram"],
+  "scouts": [
+    "online",
+    "kz",
+    "ai",
+    "students",
+    "instagram"
+  ],
   "instagram_accounts": [],
   "devpost": true,
   "devpost_keywords": [],
   "max_items": 15,
-  "send_when_empty": false
+  "send_when_empty": false,
+  "build_model": "claude-opus-5-5",
+  "build_budget_usd": 15
 }

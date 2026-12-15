@@ -1,0 +1,81 @@
+name: Жоба агенті
+
+on:
+  workflow_dispatch:
+    inputs:
+      hackathon:
+        description: "Хакатонның сілтемесі немесе атауы"
+        required: true
+      wishes:
+        description: "Тілектер: тақырып, технология, команда (міндетті емес)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write   # дайын жобаны project/... тармағына жіберу үшін
+
+concurrency:
+  group: build-project
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      HACKATHON: ${{ inputs.hackathon }}
+      WISHES: ${{ inputs.wishes }}
+      WORK: /tmp/hackwork
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false   # агент GitHub токенін көрмейді
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - run: pip install -r requirements.txt
+
+      - run: npm install -g @anthropic-ai/claude-code@2
+
+      - name: Дайындық
+        id: prep
+        run: python builder/build.py prepare
+
+      # Агентке тек Anthropic кілті беріледі: Telegram мен GitHub токендері бұл қадамда жоқ.
+      - name: Агент жобаны жасайды
+        working-directory: /tmp/hackwork/project
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          MODEL: ${{ steps.prep.outputs.model }}
+          BUDGET: ${{ steps.prep.outputs.budget }}
+        run: |
+          claude -p "$(cat "$WORK/prompt.md")" \
+            --model "$MODEL" \
+            --max-budget-usd "$BUDGET" \
+            --dangerously-skip-permissions \
+            --output-format json > "$WORK/claude.json" || echo "Агент қатемен аяқталды"
+          python -c "import json,sys; d=json.load(open(sys.argv[1])); print({k: d.get(k) for k in ('subtype','is_error','num_turns','total_cost_usd')})" "$WORK/claude.json" || true
+          ls -la
+
+      - name: GitHub-қа жіберу
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.prep.outputs.branch }}
+        run: python builder/build.py publish
+
+      - name: Telegram-ға хабарлау
+        if: always() && steps.prep.outcome == 'success'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BRANCH: ${{ steps.prep.outputs.branch }}
+          PUBLISHED: ${{ steps.publish.outcome }}
+        run: python builder/build.py notify
