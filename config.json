@@ -1,0 +1,17 @@
+{
+  "topic": "Кез келген",
+  "region": "Әлем бойынша",
+  "format": "Кез келген",
+  "level": "Студенттер",
+  "months": 3,
+  "extra": "",
+  "timezone": "Asia/Almaty",
+  "model": "claude-opus-5-5",
+  "effort": "medium",
+  "scouts": ["online", "kz", "ai", "students", "instagram"],
+  "instagram_accounts": [],
+  "devpost": true,
+  "devpost_keywords": [],
+  "max_items": 15,
+  "send_when_empty": false
+}
