@@ -452,8 +452,14 @@ def show_chat_ids(token: str):
             chats[chat["id"]] = chat.get("title") or chat.get("username") or chat.get("first_name") or ""
     if not chats:
         print("Чат табылмады. Ботқа Telegram-да /start деп жазыңыз да, қайта іске қосыңыз.")
+    # The ID goes to the chat itself, not to the (possibly public) Actions log.
     for cid, name in chats.items():
-        print(f"TELEGRAM_CHAT_ID = {cid}   ({name})")
+        try:
+            send(token, str(cid), f"Бұл чаттың ID-і: <code>{cid}</code>\n"
+                                  "Оны GitHub-та TELEGRAM_CHAT_ID деген secret етіп сақтаңыз.")
+            print(f"Чат ID-і Telegram-ға жіберілді: …{str(cid)[-4:]}")
+        except RuntimeError as e:
+            print(f"Чат …{str(cid)[-4:]}: жіберілмеді ({e})")
 
 
 # ---------------------------------------------------------------- main

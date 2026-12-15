@@ -227,3 +227,14 @@ def test_tg_error_hides_token(monkeypatch):
     with pytest.raises(RuntimeError) as e:
         bot.tg("123:SECRET", "sendMessage", chat_id=1, text="x")
     assert "SECRET" not in str(e.value) and "Unauthorized" in str(e.value)
+
+
+def test_chat_id_goes_to_telegram_not_log(monkeypatch, capsys):
+    upd = [{"message": {"chat": {"id": -1001234567890, "title": "Team"}}}]
+    sent = []
+    monkeypatch.setattr(bot, "tg", lambda token, method, **kw: upd)
+    monkeypatch.setattr(bot, "send", lambda token, chat, text: sent.append((chat, text)))
+    bot.show_chat_ids("123:abc")
+    out = capsys.readouterr().out
+    assert "-1001234567890" not in out and "7890" in out
+    assert sent and sent[0][0] == "-1001234567890" and "-1001234567890" in sent[0][1]
